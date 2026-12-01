@@ -19,7 +19,7 @@ Item {
     property int pacmanCount: -2
     property int aurCount: -2
     property int flatpakCount: -2
-    property string aurHelper: ""          // "paru" | "yay" | ""
+    property string aurHelper: ""          // "paru" | "yay" | "shelly" | ""
 
     // ---- update.sh options ----
     property bool optPull: true            // git pull the dotfiles repo first
@@ -49,10 +49,12 @@ Item {
     }
 
     // Wrap a script so the terminal stays open until Enter is pressed.
+    // Settings unmounts 20s after it closes and kills its child processes,
+    // which closed the update terminal mid-download. Detach so Kitty survives.
     function inTerminal(title, script) {
         const full = script
             + "; printf '\\n\\033[1;32m[DONE]\\033[0m Press Enter to close...'; read -r _"
-        return [terminal, "--title", title, "bash", "-c", full]
+        return [terminal, "--detach", "--hold", "--title", title, "bash", "-c", full]
     }
 
     function run(title, script) {
@@ -60,7 +62,7 @@ Item {
             page.statusText = "ANOTHER UPDATE IS STILL RUNNING"
             return
         }
-        page.statusText = title.toUpperCase() + " RUNNING…"
+        page.statusText = title.toUpperCase() + " OPENED IN TERMINAL"
         runner.title = title
         runner.command = inTerminal(title, script)
         runner.running = true
@@ -71,8 +73,17 @@ Item {
     readonly property string flatpakScript: "flatpak update -y"
 
     function aurScript() {
-        if (aurHelper === "") return "echo 'No AUR helper (paru/yay) found.'"
+        if (aurHelper === "") return "echo 'No AUR helper (paru/yay/shelly) found.'"
+        if (aurHelper === "shelly") return "shelly upgrade aur"
         return aurHelper + " -Sua"
+    }
+
+    function aurCountScript() {
+        if (aurHelper === "")
+            return "echo -1"
+        if (aurHelper === "shelly")
+            return "shelly list-updates aur -n -j 2>/dev/null | python3 -c 'import json,sys; t=sys.stdin.read().strip(); print(len(json.loads(t)) if t[:1]==\"[\" else -1)'"
+        return aurHelper + " -Qua 2>/dev/null | wc -l"
     }
 
     function allScript() {
@@ -108,14 +119,16 @@ Item {
         id: runner
         property string title: ""
         onExited: exitCode => {
-            page.statusText = runner.title.toUpperCase() + " FINISHED"
+            // --detach makes this launcher exit at once; the window stays open.
+            if (exitCode !== 0)
+                page.statusText = runner.title.toUpperCase() + " FAILED TO OPEN"
             refreshTimer.restart()
         }
     }
 
     Process {
         id: helperDetect
-        command: ["sh", "-c", "command -v paru >/dev/null 2>&1 && echo paru || { command -v yay >/dev/null 2>&1 && echo yay; }"]
+        command: ["sh", "-c", "if command -v paru >/dev/null 2>&1; then echo paru; elif command -v yay >/dev/null 2>&1; then echo yay; elif command -v shelly >/dev/null 2>&1; then echo shelly; fi"]
         stdout: StdioCollector {
             onStreamFinished: {
                 page.aurHelper = text.trim()
@@ -137,7 +150,7 @@ Item {
 
     Process {
         id: aurCheck
-        command: ["sh", "-c", page.aurHelper === "" ? "echo -1" : page.aurHelper + " -Qua 2>/dev/null | wc -l"]
+        command: ["sh", "-c", page.aurCountScript()]
         stdout: StdioCollector {
             onStreamFinished: {
                 const n = parseInt(text.trim())

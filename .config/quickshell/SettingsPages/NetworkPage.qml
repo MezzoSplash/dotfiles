@@ -7,6 +7,8 @@ Item {
 
     // ── State ────────────────────────────────────────────────────
     property bool wifiEnabled: true
+    property bool hasWifi: false
+    property bool wifiKnown: false
     property var networks: []
     property var savedProfiles: []     // names of saved Wi-Fi profiles
     property string pendingSsid: ""
@@ -17,11 +19,13 @@ Item {
     readonly property bool debug: true
     function dbg(msg) { if (debug) console.log("[net] " + msg) }
 
-    // Ethernet status (device, connection state, active connection name)
+    // Wired link. No control that can turn the only Ethernet port off.
     property var ethernet: ({
         device: "",
         state: "disconnected",
-        connection: ""
+        connection: "",
+        address: "",
+        speed: ""
     })
 
     // Fonts
@@ -46,6 +50,16 @@ Item {
     readonly property string icLock: "\uf023"
     readonly property string icEth: "\uf6ff"
     readonly property string icRefresh: "\uf021"
+
+    function formatLink(mbps) {
+        var n = parseInt(mbps, 10)
+        if (isNaN(n) || n <= 0) return ""
+        if (n >= 1000) {
+            var g = n / 1000
+            return (g % 1 === 0 ? g.toFixed(0) : g.toFixed(1)) + " Gb/s"
+        }
+        return n + " Mb/s"
+    }
 
     function formatSpeed(bps) {
         if (bps < 1024) return bps.toFixed(0) + " B/s"
@@ -136,36 +150,72 @@ Item {
         onTriggered: netDev.reload()
     }
 
-    // ── Ethernet status (device / state / connection name) ─────────
+    // ── Ethernet status, plus whether a Wi-Fi device exists ───────
+    readonly property string ethProbe:
+        "nmcli -t -f DEVICE,TYPE,STATE,CONNECTION device; echo __QS_NET__; "
+        + "for n in /sys/class/net/*; do name=${n##*/}; "
+        + "case \"$name\" in lo|tailscale*|docker*|veth*|br-*|virbr*|wg*|tun*|tap*) continue;; esac; "
+        + "addr=$(ip -4 -br addr show \"$name\" 2>/dev/null | awk '{print $3}'); "
+        + "spd=$(cat \"$n/speed\" 2>/dev/null || true); "
+        + "printf '%s|%s|%s\\n' \"$name\" \"$addr\" \"$spd\"; done"
+
     Process {
         id: pEthernet
-        command: ["nmcli", "-t", "-f", "DEVICE,TYPE,STATE,CONNECTION", "device"]
+        command: ["sh", "-c", page.ethProbe]
 
         stdout: StdioCollector {
             onStreamFinished: {
-                var result = { device: "", state: "disconnected", connection: "" }
-                var raw = text.trim()
-
-                if (raw) {
-                    var lines = raw.split("\n")
-
-                    for (var i = 0; i < lines.length; ++i) {
-                        var line = lines[i].trim()
-                        if (!line) continue
-
-                        var fields = line.split(":")
-                        if (fields.length < 4) continue
-
-                        if (fields[1] === "ethernet") {
-                            result.device = fields[0]
-                            result.state = fields[2]
-                            result.connection = fields.slice(3).join(":")
-                            break
-                        }
-                    }
+                var raw = text
+                var marker = "__QS_NET__"
+                var cut = raw.indexOf(marker)
+                var devText = cut >= 0 ? raw.slice(0, cut) : raw
+                var extraText = cut >= 0 ? raw.slice(cut + marker.length) : ""
+                var extras = {}
+                var extraLines = extraText.split("\n")
+                for (var e = 0; e < extraLines.length; ++e) {
+                    var bits = extraLines[e].split("|")
+                    if (bits.length >= 3 && bits[0])
+                        extras[bits[0]] = { address: bits[1], speed: bits[2] }
                 }
 
+                var result = { device: "", state: "disconnected", connection: "", address: "", speed: "" }
+                var sawWifi = false
+                var lines = devText.trim() ? devText.trim().split("\n") : []
+                for (var i = 0; i < lines.length; ++i) {
+                    var line = lines[i].trim()
+                    if (!line || line === "__QS_NET__") continue
+                    var fields = line.split(":")
+                    if (fields.length < 3) continue
+                    if (fields[1] === "wifi") sawWifi = true
+                    if (fields[1] === "ethernet") {
+                        var candidate = {
+                            device: fields[0],
+                            state: fields[2],
+                            connection: fields.slice(3).join(":"),
+                            address: "",
+                            speed: ""
+                        }
+                        if (!result.device || (candidate.state === "connected" && result.state !== "connected"))
+                            result = candidate
+                    }
+                }
+                if (result.device && extras[result.device]) {
+                    var addr = extras[result.device].address || ""
+                    var slash = addr.indexOf("/")
+                    result.address = slash > 0 ? addr.slice(0, slash) : addr
+                    result.speed = page.formatLink(extras[result.device].speed)
+                }
                 page.ethernet = result
+
+                var became = sawWifi && !page.hasWifi
+                page.hasWifi = sawWifi
+                page.wifiKnown = true
+                if (!sawWifi) page.networks = []
+                if (became) {
+                    pRadioGet.running = true
+                    pSaved.running = true
+                    pList.running = true
+                }
             }
         }
 
@@ -184,7 +234,6 @@ Item {
     Process {
         id: pRadioGet
         command: ["nmcli", "radio", "wifi"]
-        running: true
 
         stdout: StdioCollector {
             onStreamFinished: page.wifiEnabled = text.trim() === "enabled"
@@ -196,7 +245,7 @@ Item {
         stdout: StdioCollector {
             onStreamFinished: {
                 pRadioGet.running = true
-                if (page.wifiEnabled) pList.running = true
+                if (page.hasWifi && page.wifiEnabled) pList.running = true
                 else page.networks = []
             }
         }
@@ -304,7 +353,7 @@ Item {
     }
 
     function rescan() {
-        if (!page.wifiEnabled || pRescan.running) return
+        if (!page.hasWifi || !page.wifiEnabled || pRescan.running) return
         pRescan.running = true
     }
 
@@ -327,7 +376,7 @@ Item {
 
             pSaved.running = true
             pEthernet.running = true
-            if (page.wifiEnabled) pList.running = true
+            if (page.hasWifi && page.wifiEnabled) pList.running = true
         }
 
         stdout: StdioCollector {
@@ -434,9 +483,6 @@ Item {
     }
 
     Component.onCompleted: {
-        pRadioGet.running = true
-        pSaved.running = true
-        pList.running = true
         pEthernet.running = true
     }
 
@@ -456,6 +502,7 @@ Item {
             spacing: 9
 
             Row {
+                visible: page.hasWifi
                 width: parent.width
                 height: 36
                 spacing: 9
@@ -578,7 +625,7 @@ Item {
         Rectangle {
             id: ethCard
             width: parent.width
-            height: 46
+            height: 56
             radius: Theme.radius
             color: page.ethernet.state === "connected"
                 ? Theme.alpha(Theme.accent2, 0.10)
@@ -586,42 +633,8 @@ Item {
             border.width: 1
             border.color: page.ethernet.state === "connected" ? Theme.accent2 : Theme.border
 
-            Row {
-                anchors.left: parent.left
-                anchors.leftMargin: 14
-                anchors.verticalCenter: parent.verticalCenter
-                spacing: 9
-
-                Text {
-                    text: page.icEth
-                    color: page.ethernet.state === "connected" ? Theme.accent2 : Theme.textDim
-                    font.family: Theme.iconFont
-                    font.pixelSize: Theme.textSizeSection
-                }
-
-                Column {
-                    anchors.verticalCenter: parent.verticalCenter
-                    spacing: 2
-
-                    Text {
-                        text: "Ethernet"
-                        color: Theme.text
-                        font.family: page.monoFont
-                        font.pixelSize: Theme.textSizeGroup
-                    }
-
-                    Text {
-                        text: page.ethernet.state === "connected"
-                            ? (page.ethernet.connection || page.ethernet.device)
-                            : "Disconnected"
-                        color: Theme.textDim
-                        font.family: page.monoFont
-                        font.pixelSize: Theme.textSizeSmall
-                    }
-                }
-            }
-
             Text {
+                id: ethState
                 anchors.right: parent.right
                 anchors.rightMargin: 14
                 anchors.verticalCenter: parent.verticalCenter
@@ -630,6 +643,58 @@ Item {
                 font.family: page.monoFont
                 font.pixelSize: Theme.textSizeSmall
                 font.letterSpacing: 1
+            }
+
+            Row {
+                id: ethBody
+                anchors.left: parent.left
+                anchors.leftMargin: 14
+                anchors.right: ethState.left
+                anchors.rightMargin: 12
+                anchors.verticalCenter: parent.verticalCenter
+                spacing: 9
+
+                Text {
+                    id: ethIcon
+                    text: page.icEth
+                    color: page.ethernet.state === "connected" ? Theme.accent2 : Theme.textDim
+                    font.family: Theme.iconFont
+                    font.pixelSize: Theme.textSizeSection
+                }
+
+                Column {
+                    width: ethBody.width - ethIcon.width - ethBody.spacing
+                    anchors.verticalCenter: parent.verticalCenter
+                    spacing: 2
+
+                    Text {
+                        width: parent.width
+                        elide: Text.ElideRight
+                        text: page.ethernet.state === "connected"
+                            ? (page.ethernet.connection || "Ethernet")
+                            : "Ethernet"
+                        color: Theme.text
+                        font.family: page.monoFont
+                        font.pixelSize: Theme.textSizeGroup
+                    }
+
+                    Text {
+                        width: parent.width
+                        elide: Text.ElideRight
+                        text: {
+                            if (page.ethernet.state !== "connected")
+                                return page.ethernet.device || "No wired connection"
+                            var bits = []
+                            if (page.ethernet.device) bits.push(page.ethernet.device)
+                            if (page.ethernet.address) bits.push(page.ethernet.address)
+                            if (page.ethernet.speed) bits.push(page.ethernet.speed)
+                            return bits.join("  ·  ")
+                        }
+                        color: Theme.textDim
+                        font.family: page.monoFont
+                        font.pixelSize: Theme.textSizeSmall
+                    }
+                }
             }
         }
 
@@ -648,8 +713,9 @@ Item {
         // ── Wi-Fi network list ───────────────────────────────────
         Item {
             id: listContainer
+            visible: page.hasWifi
             width: parent.width
-            height: parent.height - y
+            height: visible ? parent.height - y : 0
 
             Flickable {
                 anchors.fill: parent
@@ -663,7 +729,7 @@ Item {
                     spacing: 6
 
                     Text {
-                        visible: !page.wifiEnabled
+                        visible: page.hasWifi && !page.wifiEnabled
                         width: parent.width
                         text: "Wi-Fi is disabled"
                         color: Theme.textDim
@@ -673,7 +739,7 @@ Item {
                     }
 
                     Text {
-                        visible: page.wifiEnabled && !page.networks.length
+                        visible: page.hasWifi && page.wifiEnabled && !page.networks.length
                         width: parent.width
                         text: "Scanning Wi-Fi networks"
                         color: Theme.textDim

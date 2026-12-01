@@ -1,4 +1,5 @@
 import Quickshell
+import Quickshell.Bluetooth
 import Quickshell.Io
 import Quickshell.Wayland
 import QtQuick
@@ -70,13 +71,14 @@ Scope {
 
     // ---- navigation -------------------------------------------------------
     property int selectedIndex: 0
+    readonly property bool hasBluetooth: Bluetooth.defaultAdapter !== null
 
     property var navItems: [
         { name: "System", icon: "󰒓", page: "SystemPage" },
         { name: "Audio", icon: "󰕾", page: "AudioPage" },
         { name: "Display", icon: "󰍹", page: "DisplayPage" },
         { name: "Input", icon: "󰍽", page: "InputPage" },
-        { name: "Network", icon: "󰖩", page: "NetworkPage" },
+        { name: "Network", icon: "\uDB80\uDE00", page: "NetworkPage" },
         { name: "Bluetooth", icon: "󰂯", page: "BluetoothPage" },
         { name: "Appearance", icon: "󰏘", page: "AppearancePage" },
         { name: "Configs", icon: "󰧮",  page: "ConfigsPage" },
@@ -86,6 +88,12 @@ Scope {
         { name: "Updates", icon: "󰚰",  page: "UpdatesPage" },
     ]
 
+    onHasBluetoothChanged: {
+        if (!hasBluetooth && navItems[selectedIndex]
+                && navItems[selectedIndex].page === "BluetoothPage")
+            selectedIndex = 4
+    }
+
     // ---- search -----------------------------------------------------------
     property string searchQuery: ""
 
@@ -94,6 +102,7 @@ Scope {
         var q = searchQuery.trim().toLowerCase()
         var out = []
         for (var i = 0; i < navItems.length; i++) {
+            if (!root.pageShown(i)) continue
             if (q === "" || navItems[i].name.toLowerCase().indexOf(q) >= 0)
                 out.push({ name: navItems[i].name, icon: navItems[i].icon,
                            page: navItems[i].page, origIndex: i })
@@ -101,8 +110,28 @@ Scope {
         return out
     }
 
-    function nextPage() { selectedIndex = (selectedIndex + 1) % navItems.length }
-    function prevPage() { selectedIndex = (selectedIndex - 1 + navItems.length) % navItems.length }
+    function pageShown(i) {
+        var item = navItems[i]
+        if (!item) return false
+        if (item.page === "BluetoothPage" && !hasBluetooth) return false
+        return true
+    }
+
+    function nextPage() {
+        var n = navItems.length
+        for (var step = 1; step <= n; step++) {
+            var i = (selectedIndex + step) % n
+            if (pageShown(i)) { selectedIndex = i; return }
+        }
+    }
+
+    function prevPage() {
+        var n = navItems.length
+        for (var step = 1; step <= n; step++) {
+            var i = (selectedIndex - step + n) % n
+            if (pageShown(i)) { selectedIndex = i; return }
+        }
+    }
 
     // ---- card geometry (persisted snap state) ----------------------------
     property real cardMargin: 40

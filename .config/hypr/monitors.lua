@@ -11,8 +11,10 @@
 -- hl.monitor({ output = "eDP-1", disabled = true })
 -- hl.monitor({ output = "HDMI-A-1", mode = "preferred", position = "auto", scale = 1 })
 
--- 3. Extend / Auto
-hl.monitor({ output = "", mode = "preferred", position = "auto", scale = 1 }) 
+-- MAG 271QP X24 (2K, 240 Hz) left. Samsung S22D300 (1080p, 60 Hz) to its right,
+-- bottom-aligned, matching the KDE layout in kwinoutputconfig.json.
+hl.monitor({ output = "DP-1",    mode = "2560x1440@239.99", position = "0x0",      scale = 1 })
+hl.monitor({ output = "HDMI-A-1", mode = "1920x1080@60.00",  position = "2560x360", scale = 1 }) 
 
 -- 4. Duplicate
 -- hl.monitor({ output = "eDP-1", mode = "preferred", position = "0x0", scale = 1 })
@@ -30,6 +32,9 @@ pcall(function()
         dofile(path)
     end
 end)
+
+MONITOR1 = "DP-1"
+MONITOR2 = "HDMI-A-1"
 
 -- WORKSPACE RULES
 -- https://wiki.hypr.land/Configuring/Workspace-Rules/

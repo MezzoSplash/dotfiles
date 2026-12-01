@@ -2,6 +2,7 @@ import QtQuick
 import QtQuick.Controls
 import Quickshell
 import Quickshell.Io
+import Quickshell.Services.UPower
 import "../"
 
 Item {
@@ -29,10 +30,10 @@ Item {
         statsMode: "compact", statsWarn: 85, batLowPct: 15,
         volStep: 2, volMax: 100,
         clock24: true, clockSeconds: false, weekMonday: true,
-        hidden: "stats,wall,settings,tasks",
-        startMods: "stats,ws",
+        hidden: "stats,gpu,wall,settings,tasks",
+        startMods: "stats,gpu,usage,ws",
         centerMods: "clock",
-        endMods: "media,volume,battery,net,notif,wall,settings,power"
+        endMods: "media,volume,battery,phone,net,tray,notif,wall,settings,power"
     })
 
     readonly property var positions: ["top", "right", "bottom", "left"]
@@ -42,11 +43,15 @@ Item {
 
     readonly property var moduleDefs: [
         { id: "stats",    l: "CPU / RAM" },
+        { id: "gpu",      l: "GPU" },
+        { id: "usage",    l: "GROK / CLAUDE / OR" },
         { id: "ws",       l: "WORKSPACES" },
         { id: "tasks",    l: "OPEN APPS" },
         { id: "media",    l: "MEDIA" },
         { id: "volume",   l: "VOLUME" },
         { id: "battery",  l: "BATTERY" },
+        { id: "phone",    l: "PHONE" },
+        { id: "tray",     l: "TRAY" },
         { id: "net",      l: "NETWORK" },
         { id: "notif",    l: "NOTIFICATIONS" },
         { id: "wall",     l: "WALLPAPERS" },
@@ -54,6 +59,11 @@ Item {
         { id: "power",    l: "POWER", fixed: true }
     ]
     readonly property var moduleIds: moduleDefs.map(d => d.id)
+    readonly property var laptopBattery: UPower.devices.values.find(d => d.isLaptopBattery)
+        ?? (UPower.displayDevice && UPower.displayDevice.isPresent
+            && UPower.displayDevice.type === UPowerDeviceType.Battery
+            ? UPower.displayDevice : null)
+    readonly property bool hasBattery: laptopBattery !== null
 
     // values changed from their defaults (reassigned on every change so bindings update)
     property var s: ({})
@@ -374,8 +384,9 @@ Item {
         id: mr
         property var def: ({})
 
+        visible: mr.def.id !== "battery" || page.hasBattery
         width: parent.width
-        height: 32
+        height: visible ? 32 : 0
 
         Row {
             anchors.left: parent.left
@@ -706,18 +717,19 @@ Item {
                             onToggled: v => page.set("wsScroll", v)
                         }
                         BarChoice {
-                            label: "CPU / RAM STYLE"
+                            label: "CPU / RAM / GPU STYLE"
                             options: page.statsModes
                             current: page.val("statsMode")
                             onPicked: v => page.set("statsMode", v)
                         }
                         BarSlider {
-                            label: "HIGH CPU / RAM WARNING"
+                            label: "HIGH CPU / RAM / GPU WARNING"
                             from: 50; to: 100; step: 5; unit: "%"
                             value: page.val("statsWarn")
                             onMoved: v => page.set("statsWarn", v)
                         }
                         BarSlider {
+                            visible: page.hasBattery
                             label: "LOW BATTERY WARNING"
                             from: 5; to: 50; step: 5; unit: "%"
                             value: page.val("batLowPct")

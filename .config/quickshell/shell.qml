@@ -1,3 +1,4 @@
+//@ pragma UseQApplication
 import Quickshell
 
 ShellRoot {
@@ -8,6 +9,7 @@ ShellRoot {
     RecorderOSD {}
     PowerMenu {}
     Bar {}
+    ActiveScreen {}
     Todo {}
     Wheel {}
 }

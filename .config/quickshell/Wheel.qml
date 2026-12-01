@@ -40,29 +40,41 @@ Scope {
 
     property int selected: -1
 
-    // toggle states
-    property bool wifiOn: false
+    // toggle states. Ethernet replaces Wi-Fi; brightness is DDC on a real monitor.
+    property bool ethUp: false
     property bool nightOn: false
     property bool dndOn: false
-    property real brightness: 0.6          // 0..1, synced from brightnessctl
+    property bool hasBrightness: false
+    property bool brightKnown: false
+    property int brightDisplay: -1
+    property int brightMax: 100
+    property int brightPending: -1
+    property real brightness: 0
     property int brightnessStep: 5         // percent per scroll notch / keypress
-    readonly property bool btOn: Bluetooth.defaultAdapter ? Bluetooth.defaultAdapter.enabled : false
+    readonly property bool hasBluetooth: Bluetooth.defaultAdapter !== null
+    readonly property bool btOn: hasBluetooth && Bluetooth.defaultAdapter.enabled
+    readonly property string brightScript: Quickshell.env("HOME") + "/.config/quickshell/scripts/monitor-brightness.py"
 
     readonly property int outerZone: ringRadius + ringThickness
-    readonly property real step: 360 / items.length
-    readonly property var items: [
-        { key: "area",   name: "Area",        toggle: false,
-          cmd: ["sh", "-c", "sleep 0.25; exec \"$HOME/.config/hypr/scripts/screenshot-area.sh\""] },
-        { key: "wifi",   name: "Wi-Fi",       toggle: true },
-        { key: "bt",     name: "Bluetooth",   toggle: true },
-        { key: "dnd",    name: "DND",         toggle: true },
-        { key: "night",  name: "Night Light", toggle: true },
-        { key: "bright", name: "Brightness",  toggle: false, adjust: true }
-    ]
+    readonly property real step: items.length > 0 ? 360 / items.length : 360
+    readonly property var items: {
+        var list = [
+            { key: "area", name: "Area", toggle: false,
+              cmd: ["sh", "-c", "sleep 0.25; exec \"$HOME/.config/hypr/scripts/screenshot-area.sh\""] },
+            { key: "eth", name: "Ethernet", toggle: false,
+              cmd: ["qs", "ipc", "call", "settings", "network"] }
+        ]
+        if (root.hasBluetooth)
+            list.push({ key: "bt", name: "Bluetooth", toggle: true })
+        list.push({ key: "dnd", name: "DND", toggle: true })
+        list.push({ key: "night", name: "Night Light", toggle: true })
+        if (root.hasBrightness)
+            list.push({ key: "bright", name: "Brightness", toggle: false, adjust: true })
+        return list
+    }
 
     function isOn(key) {
         switch (key) {
-        case "wifi":  return wifiOn
         case "bt":    return btOn
         case "night": return nightOn
         case "dnd":   return dndOn
@@ -70,10 +82,18 @@ Scope {
         return false
     }
 
+    function hubStatus(it) {
+        if (!it) return ""
+        if (it.adjust) return Math.round(root.brightness * 100) + "%"
+        if (it.key === "eth") return root.ethUp ? "Connected" : "Down"
+        if (it.toggle) return root.isOn(it.key) ? "ON" : "OFF"
+        return ""
+    }
+
     function iconFor(key) {
         switch (key) {
         case "area":   return "\uf125"
-        case "wifi":   return wifiOn ? "\udb81\udda9" : "\udb81\uddaa"   // 󰖩 / 󰖪
+        case "eth":    return "\uDB80\uDE00"
         case "bt":     return btOn ? "\udb80\udcaf" : "\udb80\udcb2"      // 󰂯 / 󰂲
         case "night":  return "\uf186"                                    //  moon
         case "dnd":    return dndOn ? "\udb80\udc9b" : "\udb80\udc9a"    // 󰂛 / 󰂚
@@ -84,10 +104,19 @@ Scope {
 
     // ---- state readers ----------------------------------------------------
     Process {
-        id: wifiCheck
-        command: ["nmcli", "radio", "wifi"]
+        id: ethCheck
+        command: ["nmcli", "-t", "-f", "TYPE,STATE", "device"]
         stdout: StdioCollector {
-            onStreamFinished: root.wifiOn = text.trim() === "enabled"
+            onStreamFinished: {
+                var up = false
+                var lines = text.trim().split("\n")
+                for (var i = 0; i < lines.length; i++) {
+                    var f = lines[i].split(":")
+                    if (f.length >= 2 && f[0] === "ethernet" && f[1] === "connected")
+                        up = true
+                }
+                root.ethUp = up
+            }
         }
     }
 
@@ -107,20 +136,29 @@ Scope {
 
     Process {
         id: brightCheck
-        command: ["brightnessctl", "-m"]
+        command: ["python3", root.brightScript, "get"]
         stdout: StdioCollector {
             onStreamFinished: {
-                var parts = text.trim().split(",")
-                if (parts.length >= 4) {
-                    var pct = parseInt(parts[3])
-                    if (!isNaN(pct)) root.brightness = pct / 100
+                if (brightWrite.running) return
+                var data
+                try { data = JSON.parse(text) } catch (e) { return }
+                var mons = data && data.monitors ? data.monitors : []
+                if (!mons.length) {
+                    root.hasBrightness = false
+                    root.brightKnown = false
+                    return
                 }
+                root.brightDisplay = mons[0].display
+                root.brightMax = mons[0].max > 0 ? mons[0].max : 100
+                root.brightness = Math.max(0, Math.min(1, mons[0].percent / 100))
+                root.brightKnown = true
+                root.hasBrightness = true
             }
         }
     }
 
     function refreshStates() {
-        wifiCheck.running = true
+        ethCheck.running = true
         nightCheck.running = true
         dndCheck.running = true
         brightCheck.running = true
@@ -159,10 +197,6 @@ Scope {
     // ---- actions ----------------------------------------------------------
     function toggleItem(key) {
         switch (key) {
-        case "wifi":
-            Quickshell.execDetached({ command: ["nmcli", "radio", "wifi", root.wifiOn ? "off" : "on"] })
-            root.wifiOn = !root.wifiOn
-            break
         case "bt":
             toggleBluetooth()
             break
@@ -181,11 +215,28 @@ Scope {
         recheckTimer.restart()
     }
 
+    // Writes are slow DDC calls, so scroll notches update the number immediately
+    // and one setvcp goes out after the wheel settles. Nothing is sent until a
+    // real reading exists, so the monitor cannot jump to a default.
+    Timer {
+        id: brightWrite
+        interval: 400
+        onTriggered: {
+            if (!root.brightKnown || root.brightDisplay < 0 || root.brightPending < 0) return
+            Quickshell.execDetached({
+                command: ["python3", root.brightScript, "set",
+                          String(root.brightDisplay), String(root.brightPending), String(root.brightMax)]
+            })
+        }
+    }
+
     // floor of 1% so you can't scroll the screen fully black
     function adjustBrightness(deltaPct) {
+        if (!root.brightKnown || root.brightDisplay < 0) return
         var v = Math.max(0.01, Math.min(1, root.brightness + deltaPct / 100))
         root.brightness = v
-        Quickshell.execDetached({ command: ["brightnessctl", "set", Math.round(v * 100) + "%"] })
+        root.brightPending = Math.round(v * 100)
+        brightWrite.restart()
     }
 
     function selectedIsAdjust() {
@@ -354,19 +405,14 @@ Scope {
                             }
                             Text {
                                 anchors.horizontalCenter: parent.horizontalCenter
-                                visible: root.selected >= 0 &&
-                                         (root.items[root.selected].toggle || root.items[root.selected].adjust === true)
-                                text: {
-                                    if (root.selected < 0) return ""
-                                    var it = root.items[root.selected]
-                                    if (it.adjust) return Math.round(root.brightness * 100) + "%"
-                                    return root.isOn(it.key) ? "ON" : "OFF"
-                                }
+                                visible: root.selected >= 0 && root.hubStatus(root.items[root.selected]) !== ""
+                                text: root.selected < 0 ? "" : root.hubStatus(root.items[root.selected])
                                 font.pixelSize: 9
                                 color: {
                                     if (root.selected < 0) return Theme.textDim
                                     var it = root.items[root.selected]
-                                    return (it.adjust || root.isOn(it.key)) ? Theme.accent : Theme.textDim
+                                    var on = it.adjust || (it.key === "eth" && root.ethUp) || (it.toggle && root.isOn(it.key))
+                                    return on ? Theme.accent : Theme.textDim
                                 }
                             }
                         }
@@ -380,7 +426,8 @@ Scope {
                             required property var modelData
                             required property int index
                             readonly property bool focused: index === root.selected
-                            readonly property bool active: modelData.toggle && root.isOn(modelData.key)
+                            readonly property bool active: (modelData.key === "eth" && root.ethUp)
+                                || (modelData.toggle && root.isOn(modelData.key))
                             readonly property real midAngle: (index * root.step - 90) * Math.PI / 180
                             property real rad: root.ringRadius + (focused ? 6 : 0)
                             property real thick: root.ringThickness + (focused ? 6 : 0)

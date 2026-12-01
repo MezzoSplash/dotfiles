@@ -5,6 +5,7 @@ import Quickshell.Io
 import Quickshell.Wayland
 import Quickshell.Hyprland
 import Quickshell.Services.Pipewire
+import Quickshell.Services.SystemTray
 import Quickshell.Services.UPower
 
 Scope {
@@ -27,10 +28,10 @@ Scope {
         // clock / calendar
         clock24: true, clockSeconds: false, weekMonday: true,
         // module placement
-        hidden: "stats,wall,settings,tasks",
-        startMods: "stats,ws",
+        hidden: "stats,gpu,wall,settings,tasks",
+        startMods: "stats,gpu,usage,ws",
         centerMods: "clock",
-        endMods: "media,volume,battery,net,notif,wall,settings,power"
+        endMods: "media,volume,battery,phone,net,tray,notif,wall,settings,power"
     })
     readonly property var positions: ["top", "right", "bottom", "left"]
     readonly property var styles: ["floating", "joined", "strip"]
@@ -186,11 +187,15 @@ Scope {
     // Modules without it have a dedicated Component below (see `comps`).
     readonly property var moduleDefs: [
         { id: "stats",    l: "CPU / RAM" },
+        { id: "gpu",      l: "GPU" },
+        { id: "usage",    l: "Grok / Claude / OR" },
         { id: "ws",       l: "Workspaces" },
         { id: "tasks",    l: "Open apps" },
         { id: "media",    l: "Media" },
         { id: "volume",   l: "Volume" },
         { id: "battery",  l: "Battery" },
+        { id: "phone",    l: "Phone" },
+        { id: "tray",     l: "Tray" },
         { id: "net",      l: "Network",       cmd: "qs ipc call settings network",
                                               hint: "Open network settings" },
         { id: "notif",    l: "Notifications", cmd: "qs ipc call notifications toggle", g: "\uDB80\uDC9C",
@@ -205,7 +210,7 @@ Scope {
     readonly property var moduleIds: moduleDefs.map(d => d.id)
     readonly property var defMap: moduleDefs.reduce((m, d) => { m[d.id] = d; return m; }, {})
     readonly property var comps: ({
-        stats: statsC, ws: wsC, tasks: tasksC, media: mediaC, volume: volumeC, battery: batteryC, icon: iconC
+        stats: statsC, gpu: gpuC, usage: usageC, ws: wsC, tasks: tasksC, media: mediaC, volume: volumeC, battery: batteryC, phone: phoneC, tray: trayC, icon: iconC
     })
 
     function csv(str) { return str === "" ? [] : str.split(","); }
@@ -223,9 +228,11 @@ Scope {
     function modVisible(id) {
         if (!isOn(id)) return false;
         switch (id) {
-        case "stats":   return !vertical || cfg.statsMode === "compact";   // compact fits vertical bars
+        case "stats":
+        case "gpu":     return !vertical || cfg.statsMode === "compact";   // compact fits vertical bars
         case "media":   return Marquee.player !== null && Marquee.title !== "";
         case "battery": return battery !== null;
+        case "tray":    return SystemTray.items.values.length > 0;
         default:        return true;
         }
     }
@@ -313,6 +320,9 @@ Scope {
     property int memPercent: 0
     property real memUsedG: 0
     property real memTotalG: 0
+    property int gpuUsage: 0
+    property real gpuMemUsedG: 0
+    property real gpuMemTotalG: 0
     property string netState: "disconnected"
     property real _prevTotal: 0
     property real _prevIdle: 0
@@ -346,6 +356,22 @@ Scope {
             root.memPercent = Math.round(100 * used / total);
             root.memUsedG = used / 1048576;
             root.memTotalG = total / 1048576;
+        }
+    }
+
+    // NVIDIA GPU load + VRAM (nvidia-smi, no root needed)
+    Process {
+        id: gpuProc
+        command: ["nvidia-smi", "--query-gpu=utilization.gpu,memory.used,memory.total", "--format=csv,noheader,nounits"]
+        stdout: StdioCollector {
+            onStreamFinished: {
+                const v = text.trim().split("\n")[0].split(",").map(x => Number(x));
+                if (v.length === 3 && !v.some(isNaN)) {
+                    root.gpuUsage = Math.round(v[0]);
+                    root.gpuMemUsedG = v[1] / 1024;
+                    root.gpuMemTotalG = v[2] / 1024;
+                }
+            }
         }
     }
 
@@ -383,11 +409,100 @@ Scope {
 
     Timer {
         interval: 2000; running: root.barVisible; repeat: true; triggeredOnStart: true
-        onTriggered: { statFile.reload(); memFile.reload(); }
+        onTriggered: { statFile.reload(); memFile.reload(); if (root.isOn("gpu") && !gpuProc.running) gpuProc.running = true; }
     }
     Timer {
         interval: 10000; running: root.barVisible; repeat: true; triggeredOnStart: true
         onTriggered: if (!netProc.running) netProc.running = true
+    }
+
+    // Grok weekly pool, Claude plan usage, and OpenRouter dollars left.
+    property var usageGrok: ({})
+    property var usageClaude: ({})
+    property var usageRouter: ({})
+
+    function usageTip(title, meter) {
+        if (meter && typeof meter.left === "number") {
+            let tip = title + " $" + (meter.leftText || meter.left) + " left";
+            if (meter.usedText && meter.boughtText)
+                tip += "\n$" + meter.usedText + " of $" + meter.boughtText;
+            if (meter.stale) tip += "\nCached reading";
+            return tip;
+        }
+        if (!meter || typeof meter.percent !== "number") {
+            const why = meter && meter.error ? meter.error : "unavailable";
+            return title + ": " + why;
+        }
+        let tip = title;
+        if (meter.window) tip += " " + meter.window;
+        tip += " " + Math.round(meter.percent) + "% used";
+        if (meter.resetsLocal) tip += " · resets " + meter.resetsLocal;
+        if (meter.plan) tip += " · " + meter.plan;
+        if (meter.products && meter.products.length)
+            tip += "\n" + meter.products.map(p => p.name + " " + Math.round(p.percent)).join(" · ");
+        if (meter.stale) tip += "\nCached reading";
+        return tip;
+    }
+
+    function refreshUsage() { if (!usageProc.running) usageProc.running = true; }
+
+    FileView {
+        id: usageFile
+        path: Quickshell.env("HOME") + "/.config/quickshell/state/ai-usage.json"
+        printErrors: false
+        watchChanges: true
+        onFileChanged: reload()
+        onLoaded: {
+            try {
+                const data = JSON.parse(text());
+                root.usageGrok = data.grok ?? ({});
+                root.usageClaude = data.claude ?? ({});
+                root.usageRouter = data.openrouter ?? ({});
+            } catch (e) {}
+        }
+    }
+
+    Process {
+        id: usageProc
+        command: ["python3", Quickshell.env("HOME") + "/.config/quickshell/scripts/ai-usage.py"]
+        // os.replace drops the inotify watch, so the file signal never arrives.
+        onExited: usageFile.reload()
+    }
+
+    Timer {
+        interval: 600000; running: root.barVisible; repeat: true; triggeredOnStart: true
+        onTriggered: root.refreshUsage()
+    }
+
+    // Paired KDE Connect phone. Battery stays on this module; the tray is for other apps.
+    property var phone: ({})
+
+    readonly property string phoneTip: {
+        const p = phone;
+        if (!p || !p.id) return "No phone";
+        if (!p.reachable) return p.name + " · offline";
+        let tip = p.name;
+        if (typeof p.charge === "number") tip += " · " + p.charge + "%";
+        if (p.charging) tip += " · charging";
+        return tip;
+    }
+
+    function refreshPhone() { if (!phoneProc.running) phoneProc.running = true; }
+
+    Process {
+        id: phoneProc
+        command: ["python3", Quickshell.env("HOME") + "/.config/quickshell/scripts/phone-status.py"]
+        stdout: StdioCollector {
+            onStreamFinished: {
+                try { root.phone = JSON.parse(text); }
+                catch (e) { root.phone = ({}); }
+            }
+        }
+    }
+
+    Timer {
+        interval: 15000; running: root.barVisible; repeat: true; triggeredOnStart: true
+        onTriggered: root.refreshPhone()
     }
 
     PwObjectTracker { objects: [Pipewire.defaultAudioSink] }
@@ -799,6 +914,84 @@ Scope {
         }
     }
 
+    // GPU — its own module (toggle / place it separately from CPU / RAM). Same look as the stats blocks.
+    Component {
+        id: gpuC
+        Lane {
+            Mod {
+                readonly property bool compact: cfg.statsMode === "compact"
+                readonly property int val: root.gpuUsage
+
+                baseSize: root.sz.stat
+                glyphSize: root.sz.stat + 2
+                glyph: compact ? "\uDB82\uDCAE" : ""
+                text: compact ? val + "%" : "GPU " + val + "%"
+                spacing: compact ? 4 : root.sizeIconGap
+                padX: compact ? Math.max(0, cfg.modPad - 8) : cfg.modPad
+
+                interactive: false
+                warning: val >= cfg.statsWarn
+                tip: "GPU usage: " + val + "%  VRAM: " + root.gpuMemUsedG.toFixed(1) + " / "
+                     + root.gpuMemTotalG.toFixed(1) + " GiB"
+            }
+        }
+    }
+
+    // Grok weekly pool (G), Claude plan usage (C), OpenRouter dollars left (O).
+    Component {
+        id: usageC
+        Lane {
+            Mod {
+                readonly property bool known: typeof root.usageGrok.percent === "number"
+                readonly property int shownPct: known ? Math.round(root.usageGrok.percent) : 0
+                baseSize: root.sz.stat
+                glyphSize: root.sz.stat
+                glyph: "G"
+                text: known ? shownPct + "%" : "—"
+                vtext: known ? String(shownPct) : "—"
+                spacing: 3
+                padX: Math.max(0, cfg.modPad - 10)
+                warning: known && shownPct >= cfg.statsWarn
+                tip: root.usageTip("Grok", root.usageGrok)
+                primaryHint: "Refresh"
+                onPrimary: root.refreshUsage()
+            }
+            Mod {
+                readonly property bool known: typeof root.usageClaude.percent === "number"
+                readonly property int shownPct: known ? Math.round(root.usageClaude.percent) : 0
+                baseSize: root.sz.stat
+                glyphSize: root.sz.stat
+                glyph: "C"
+                text: known ? shownPct + "%" : "—"
+                vtext: known ? String(shownPct) : "—"
+                spacing: 3
+                padX: Math.max(0, cfg.modPad - 10)
+                warning: known && shownPct >= cfg.statsWarn
+                tip: root.usageTip("Claude", root.usageClaude)
+                primaryHint: "Refresh"
+                onPrimary: root.refreshUsage()
+            }
+            Mod {
+                readonly property bool known: typeof root.usageRouter.left === "number"
+                readonly property string shown: known
+                    ? (root.usageRouter.label || String(Math.round(root.usageRouter.left)))
+                    : "—"
+                baseSize: root.sz.stat
+                glyphSize: root.sz.stat
+                glyph: "O"
+                text: known ? "$" + shown : "—"
+                vtext: shown
+                spacing: 3
+                padX: Math.max(0, cfg.modPad - 10)
+                warning: known && typeof root.usageRouter.percent === "number"
+                    && Math.round(root.usageRouter.percent) >= cfg.statsWarn
+                tip: root.usageTip("OpenRouter", root.usageRouter)
+                primaryHint: "Refresh"
+                onPrimary: root.refreshUsage()
+            }
+        }
+    }
+
     Component {
         id: wsC
         Item {
@@ -960,6 +1153,115 @@ Scope {
             warning: root.batLow
             active: root.batCharging
             tip: root.batTip
+        }
+    }
+
+    // Background apps that registered a StatusNotifier icon (Steam, Discord, …).
+    Component {
+        id: trayC
+        Lane {
+            gap: 2
+            Repeater {
+                model: SystemTray.items
+                delegate: Interactive {
+                    id: trayItem
+                    required property var modelData
+
+                    readonly property bool isSteam: (modelData.id || "").toLowerCase() === "steam"
+
+                    function openMenu() {
+                        if (!modelData.hasMenu || !modelData.menu) return;
+                        trayMenu.menu = modelData.menu;
+                        trayMenu.anchor.updateAnchor();
+                        if (trayMenu.visible) trayMenu.close();
+                        trayMenu.open();
+                    }
+
+                    // Left bar opens to the right of the icon. Other edges mirror that.
+                    readonly property var menuEdges: cfg.position === "right" ? (Edges.Left | Edges.Top)
+                                                     : cfg.position === "top" ? (Edges.Left | Edges.Bottom)
+                                                     : cfg.position === "bottom" ? (Edges.Left | Edges.Top)
+                                                     : (Edges.Right | Edges.Top)
+                    readonly property var menuGravity: cfg.position === "right" ? (Edges.Left | Edges.Bottom)
+                                                       : cfg.position === "top" ? (Edges.Right | Edges.Bottom)
+                                                       : cfg.position === "bottom" ? (Edges.Right | Edges.Top)
+                                                       : (Edges.Right | Edges.Bottom)
+
+                    QsMenuAnchor {
+                        id: trayMenu
+                        anchor.item: trayItem
+                        anchor.edges: trayItem.menuEdges
+                        anchor.gravity: trayItem.menuGravity
+                        anchor.adjustment: PopupAdjustment.Flip | PopupAdjustment.Slide
+                    }
+
+                    Layout.alignment: Qt.AlignCenter
+                    implicitWidth: root.vertical ? root.panelThick : root.sz.taskIcon + 10
+                    implicitHeight: root.vertical ? root.sz.taskIcon + 10
+                                                  : Math.max(root.panelThick - 2, root.sz.taskIcon + 6)
+                    warning: modelData.status === Status.NeedsAttention
+                    tip: {
+                        const name = modelData.tooltipTitle || modelData.title || modelData.id;
+                        const extra = modelData.tooltipDescription;
+                        return extra && extra !== name ? name + "\n" + extra : name;
+                    }
+                    primaryHint: trayItem.isSteam ? "Open Steam"
+                                 : modelData.onlyMenu ? "Open menu" : "Open"
+                    secondaryHint: modelData.hasMenu ? "Open menu" : "Secondary action"
+                    tertiaryHint: modelData.hasMenu ? "Secondary action" : ""
+                    scrollHint: "Adjust"
+                    // Steam's tray icon has no Activate method. The menu is the right click.
+                    onPrimary: modelData.onlyMenu ? openMenu()
+                             : trayItem.isSteam ? root.run("steam steam://open/main")
+                             : modelData.activate()
+                    onSecondary: modelData.hasMenu ? openMenu() : modelData.secondaryActivate()
+                    onTertiary: modelData.secondaryActivate()
+                    onScrolled: delta => modelData.scroll(Math.round(delta), false)
+
+                    Image {
+                        anchors.centerIn: parent
+                        width: root.sz.taskIcon
+                        height: root.sz.taskIcon
+                        sourceSize: Qt.size(width, height)
+                        fillMode: Image.PreserveAspectFit
+                        asynchronous: true
+                        smooth: true
+                        source: trayItem.modelData.icon
+                    }
+                }
+            }
+        }
+    }
+
+    // KDE Connect phone: battery percent, open the app, ring on right click.
+    Component {
+        id: phoneC
+        Mod {
+            readonly property bool known: !!(root.phone && root.phone.id)
+            readonly property bool online: known && root.phone.reachable
+            readonly property bool hasCharge: online && typeof root.phone.charge === "number"
+
+            baseSize: root.sz.stat
+            glyphSize: root.sz.icon
+            glyph: "\uDB80\uDD1B"
+            text: hasCharge ? root.phone.charge + "%" : "—"
+            vtext: hasCharge ? String(root.phone.charge) : "—"
+            spacing: 3
+            padX: Math.max(0, cfg.modPad - 10)
+            warning: !online || (hasCharge && root.phone.charge <= cfg.batLowPct)
+            active: online && root.phone.charging
+            tip: root.phoneTip
+            primaryHint: "Open KDE Connect"
+            secondaryHint: online ? "Ring phone" : ""
+            onPrimary: {
+                const id = known ? root.phone.id : "";
+                root.run(id ? "kdeconnect-app --device " + id : "kdeconnect-app");
+            }
+            onSecondary: {
+                if (!online) return;
+                root.run("busctl --user call org.kde.kdeconnect /modules/kdeconnect/devices/"
+                    + root.phone.id + "/findmyphone org.kde.kdeconnect.device.findmyphone ring");
+            }
         }
     }
 

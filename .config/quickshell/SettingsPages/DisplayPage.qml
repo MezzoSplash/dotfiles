@@ -13,7 +13,8 @@ Item {
     property real marginRight: 10
     property real marginTop: 0
     property real marginBottom: 0
-    property real brightnessValue: 0.6
+    property var brightnessMonitors: []
+    readonly property string brightScript: Quickshell.env("HOME") + "/.config/quickshell/scripts/monitor-brightness.py"
     property real nightlightValue: 0.5
     property bool nightlightEnabled: false
     property real sliderMarginRight: 10
@@ -26,13 +27,14 @@ Item {
 
     Process {
         id: brightnessGet
-        command: ["brightnessctl", "-m"]
+        command: ["python3", page.brightScript, "get"]
         stdout: StdioCollector {
             onStreamFinished: {
-                const parts = text.trim().split(",")
-                if (parts.length >= 4) {
-                    const pct = parseInt(parts[3])
-                    if (!isNaN(pct)) page.brightnessValue = pct / 100
+                try {
+                    const data = JSON.parse(text)
+                    page.brightnessMonitors = (data && data.monitors) ? data.monitors : []
+                } catch (e) {
+                    page.brightnessMonitors = []
                 }
             }
         }
@@ -40,9 +42,21 @@ Item {
 
     Process { id: brightnessSet }
 
-    function commitBrightness(value) {
-        const pct = Math.round(value * 100) + "%"
-        brightnessSet.command = ["brightnessctl", "set", pct]
+    function commitBrightness(display, value) {
+        let max = 100
+        const pct = Math.round(Math.max(0, Math.min(1, value)) * 100)
+        const next = []
+        for (let i = 0; i < page.brightnessMonitors.length; i++) {
+            const mon = page.brightnessMonitors[i]
+            if (mon.display === display) {
+                max = mon.max > 0 ? mon.max : 100
+                next.push({ display: mon.display, name: mon.name, percent: pct, max: max })
+            } else {
+                next.push(mon)
+            }
+        }
+        page.brightnessMonitors = next
+        brightnessSet.command = ["python3", page.brightScript, "set", String(display), String(pct), String(max)]
         brightnessSet.running = true
     }
 
@@ -639,29 +653,42 @@ Item {
 
             Rectangle { width: parent.width; height: 1; color: Theme.border }
 
-            Row {
-                width: parent.width; height: 38; spacing: 8
+            Repeater {
+                model: page.brightnessMonitors
 
-                Rectangle {
-                    width: 28; height: 28; radius: Theme.radius; anchors.verticalCenter: parent.verticalCenter
-                    color: Theme.alpha(Theme.accent2, 0.10); border.width: 1; border.color: Theme.border
-                    Text {
-                        anchors.centerIn: parent; text: "\uf185"; color: Theme.accent2
-                        font.family: Theme.iconFont; font.pixelSize: Theme.textSizeGroup
+                delegate: Row {
+                    id: brightRow
+                    required property var modelData
+                    width: parent.width
+                    height: 38
+                    spacing: 8
+
+                    Rectangle {
+                        width: 28; height: 28; radius: Theme.radius; anchors.verticalCenter: parent.verticalCenter
+                        color: Theme.alpha(Theme.accent2, 0.10); border.width: 1; border.color: Theme.border
+                        Text {
+                            anchors.centerIn: parent; text: "\uf185"; color: Theme.accent2
+                            font.family: Theme.iconFont; font.pixelSize: Theme.textSizeGroup
+                        }
                     }
-                }
 
-                Text {
-                    width: page.labelWidth; anchors.verticalCenter: parent.verticalCenter
-                    text: "BRIGHTNESS"; color: Theme.text
-                    font.family: Theme.fontFamily; font.pixelSize: Theme.textSizeGroup
-                }
+                    Text {
+                        width: 148
+                        anchors.verticalCenter: parent.verticalCenter
+                        text: brightRow.modelData.name
+                        color: Theme.text
+                        elide: Text.ElideRight
+                        font.family: Theme.fontFamily; font.pixelSize: Theme.textSizeGroup
+                    }
 
-                Slider {
-                    width: parent.width - 28 - page.labelWidth - 16 - page.sliderMarginRight
-                    height: 72; anchors.verticalCenter: parent.verticalCenter
-                    label: ""; icon: ""; value: page.brightnessValue; accentColor: Theme.accent2
-                    onCommitted: value => page.commitBrightness(value)
+                    Slider {
+                        width: parent.width - 28 - 148 - 16 - page.sliderMarginRight
+                        height: 72; anchors.verticalCenter: parent.verticalCenter
+                        label: ""; icon: ""
+                        value: brightRow.modelData.percent / 100
+                        accentColor: Theme.accent2
+                        onCommitted: value => page.commitBrightness(brightRow.modelData.display, value)
+                    }
                 }
             }
 

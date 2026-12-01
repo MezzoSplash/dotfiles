@@ -1077,6 +1077,7 @@ Item {
 
             // ---------------- TOUCHPAD ----------------
             Row {
+                visible: page.devicesKnown && page.touchpadNames.length > 0
                 spacing: 10
 
                 Text {
@@ -1093,6 +1094,7 @@ Item {
             }
 
             Rectangle {
+                visible: page.devicesKnown && page.touchpadNames.length > 0
                 width: parent.width
                 height: touchpadColumn.implicitHeight + 20
                 radius: Theme.radius
